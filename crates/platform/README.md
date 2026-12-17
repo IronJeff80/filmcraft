@@ -15,15 +15,18 @@ let availability = filmcraft_platform::register(); // Available("VideoToolbox") 
 
 ## What it does
 
-- **macOS: VideoToolbox H.264 (`avcC`) and HEVC (`hvcC`)**, 8- and 10-bit, 4:2:0 and 4:2:2
-  (`videotoolbox.rs`). The session is created from the sample entry's parameter sets with a
-  hardware decoder *required*; samples go in as `CMSampleBuffer`s with asynchronous decompression
+- **macOS: VideoToolbox H.264 (`avcC`), HEVC (`hvcC`), VP9 (`vpcC`) and AV1 (`av1C`)**, 8- and
+  10-bit, 4:2:0 and 4:2:2 for H.264 / HEVC (`videotoolbox.rs`). The session is created from the
+  sample entry's parameter sets or configuration box with a hardware decoder *required* (VP9: at
+  its first key frame, whose header is authoritative when the container only carries defaults);
+  samples go in as `CMSampleBuffer`s with asynchronous decompression
   (two access units in flight); the output callback copies each NV12 / P010-style biplanar
   `CVPixelBuffer` into planar `Yuv8` / `Yuv16` (chroma deinterleaved, 10-bit samples shifted down
   from the high bits, cropped to the conformance window when the buffer is the coded size). A
-  reorder buffer of the stream's own depth (`max_num_reorder_frames` /
-  `sps_max_num_reorder_pics`) restores presentation order; a run starting at an HEVC CRA leaves
-  out its RASL pictures, as our decoder does. Each seek (`reset`) starts a fresh session.
+  reorder buffer restores presentation order (the stream's own depth,
+  `max_num_reorder_frames` / `sps_max_num_reorder_pics`, for H.264 / HEVC; none for VP9 / AV1,
+  whose shown pictures come out in presentation order); a run starting at an HEVC CRA leaves out
+  its RASL pictures, as our decoder does. Each seek (`reset`) starts a fresh session.
 - **Windows: Media Foundation + Direct3D 11 / DXVA, H.264 (`avcC`), HEVC (`hvcC`), VP9 (`vpcC`) and
   AV1 (`av1C`)**, 8-bit 4:2:0 (H.264 Baseline / Main / High, HEVC Main, VP9 profile 0, AV1 main) and
   10-bit 4:2:0 (HEVC Main 10, VP9 profile 2, AV1 main 10)
@@ -68,7 +71,8 @@ let availability = filmcraft_platform::register(); // Available("VideoToolbox") 
   so machines without NVIDIA still start. Windows uses a Direct3D 11 device; Linux retains a primary
   CUDA context through the runtime-loaded `libcuda.so.1`, released after the encoder is destroyed.
   No SDK, CUDA toolkit or NVIDIA binaries are bundled or required at build time. 8-bit pictures go
-  in as the export's RGBA (ABGR input buffers, a ring of eight) and NVENC converts them to BT.709
+  in as the export's RGBA (ABGR input buffers, a ring of eight; on 64-bit Linux a matching GPU-rendered
+  SDR export copies the finished picture from GPU memory instead, `FILMCRAFT_NVENC_GPU_INPUT=off` turns that off) and NVENC converts them to BT.709
   limited 4:2:0 on the GPU, with the same codes as the software encoder's own conversion; a driver
   that refuses RGB input gets that CPU conversion into NV12 instead. The conversion used to run on
   the encode thread, where it competed with the render of the next frames for the thread pool and
@@ -103,9 +107,9 @@ let availability = filmcraft_platform::register(); // Available("VideoToolbox") 
   the parser and `Session` reach through the same pointer, freed in `Drop`. After a start at a CRA picture its RASL pictures are not fed (no
   decoder outputs them, and the parser would otherwise show the CRA picture with the last one's
   timestamp). A seek recreates the parser and keeps the decoder.
-- **Linux: VA-API, H.264 (`avcC`), HEVC (`hvcC`), VP8 and AV1 (frame streams)**: H.264 8-bit 4:2:0 progressive, Constrained
+- **Linux: VA-API, H.264 (`avcC`), HEVC (`hvcC`), VP8, VP9 and AV1 (frame streams)**: H.264 8-bit 4:2:0 progressive, Constrained
   Baseline / Main / High; HEVC Main, Main 10 and Main Still Picture, 4:2:0 8- and 10-bit; VP8
-  8-bit 4:2:0 progressive, non-mono; AV1 Main, 4:2:0 8- and 10-bit (`vaapi/`), on Intel (iHD, i965), AMD and other Mesa drivers.
+  8-bit 4:2:0 progressive, non-mono; VP9 Profile 0 and Profile 2, 4:2:0 8- and 10-bit; AV1 Main, 4:2:0 8- and 10-bit (`vaapi/`), on Intel (iHD, i965), AMD and other Mesa drivers.
   `libva.so.2` and `libva-drm.so.2` are loaded at run time (`vaapi/va.rs`; no libva headers needed
   to build), and each decoder opens its own display on the first DRM render node (`/dev/dri/renderD128`…) with a working driver.
   VA-API decoding is *stateless*: the host parses the stream and keeps the decoded picture buffer,
@@ -134,7 +138,7 @@ let availability = filmcraft_platform::register(); // Available("VideoToolbox") 
     none (`vaPutImage`). Pictures predicted from them (the leading pictures of an open GOP after a
     seek) are concealment in both decoders and can differ: the hardware also reads motion data the
     stand-ins do not have. Everything from the seek point on is bit-exact.
-  - *Declined up front* (our decoder is used): VP9 (not through VA-API yet), VP8 other
+  - *Declined up front* (our decoder is used): VP8 other
     than 8-bit 4:2:0 non-mono, H.264 profiles other than Baseline / Main / High, 10-bit H.264, HEVC
     range extensions and profiles other than Main / Main 10 / Main Still Picture, 4:2:2 / 4:4:4,
     field / MBAFF coding, no libva, no render
@@ -378,12 +382,12 @@ opens keep their priority. Windows and Linux are not covered yet ([ADR 0002](../
 
 | test | what |
 |---|---|
-| `tests/it/videotoolbox.rs` (macOS) | H.264 High, HEVC Main (open GOP: CRA + RASL) and HEVC Main 10, 640×360 (coded 368: cropping) with B-frames: every picture **bit-exact** with our software decoder, same pts order, count, colour and aspect, also after `reset` + reseek to every later sync sample, mid-stream `flush`, and a full pass after resets; forced mid-stream failures (`VtDecoder::fail_after`) at five points continue with the software decoder's exact output; seeded mutation of samples and parameter sets (bit flips, truncation, corrupt length prefixes) never panics or hangs; HEVC 4:2:2 10-bit is bit-exact with ffmpeg's decode |
+| `tests/it/videotoolbox.rs` (macOS) | H.264 High, HEVC Main (open GOP: CRA + RASL) and HEVC Main 10, 640×360 (coded 368: cropping) with B-frames: every picture **bit-exact** with our software decoder, same pts order, count, colour and aspect, also after `reset` + reseek to every later sync sample, mid-stream `flush`, and a full pass after resets; forced mid-stream failures (`VtDecoder::fail_after`) at five points continue with the software decoder's exact output; seeded mutation of samples and parameter sets (bit flips, truncation, corrupt length prefixes) never panics or hangs; HEVC 4:2:2 10-bit is bit-exact with ffmpeg's decode; the VP9 and AV1 fixtures get the same parity, reset + reseek, flush and damaged-input checks, and a seek to a keyframe returns its picture without later samples |
 | `tests/it/fallback.rs` (every OS) | `HybridDecoder` with a stand-in hardware decoder failing after N samples (every sync sample ± a few, first / last sample, after a seek): output identical to the software decoder; in-band parameter sets identical to the sample entry's stay in hardware, different ones switch to software |
 | `tests/setting.rs` | Hardware decoding Off gives the software decoder through `make_video_decoder` and the media stack (no hardware frames); Auto gives VideoToolbox where available |
 | `tests/it/hardware_encode.rs` (macOS) | what the hardware path takes and declines; round trip through our software decoder (every picture, in order, luma PSNR above 30 dB, keyframes no further apart than asked, no composition offsets); an export through `filmcraft_export` that decodes in our decoder and in ffmpeg / ffprobe (profile, size, frame count, BT.709); the built-in encoder still exporting everything hardware declines; exact output size at sizes that are not multiples of 16; hostile configurations (zero, huge, odd sizes, frame rates, bitrates, keyframe intervals, wrong planes) give errors and never panic; encoders dropped at any point do not crash or hang. The same for **HEVC**: Main profile, 8-bit 4:2:0, `hvc1` entry with VPS / SPS / PPS and 4-byte lengths, MP4 and QuickTime, AAC audio, two-pass refused, the format list agreeing with the probe, ffprobe reading `codec_name=hevc`, `profile=Main`, `codec_tag_string=hvc1`, `pix_fmt=yuv420p`, BT.709 |
 | `tests/it/nvenc.rs` (Windows / Linux, NVIDIA) | H.264 from NVENC (1280×720, 6 Mbps, 72 frames) decodes with our decoder at worst 46.9 dB luma PSNR; IDR at 0, 24 and 48; dts / pts right |
-| `tests/it/nvenc_export.rs` (Windows / Linux; fallback also tested without NVIDIA) | Export with hardware encoding against the software encoder through the export pipeline: the two decoded files at worst 54.8 dB luma PSNR; ffmpeg decodes the file without errors; declined cases go to the software encoder; the counters |
+| `tests/it/nvenc_export.rs` (Windows / Linux; fallback also tested without NVIDIA) | Export with hardware encoding against the software encoder through the export pipeline: the two decoded files at worst 54.8 dB luma PSNR; ffmpeg decodes the file without errors; declined cases go to the software encoder; the counters. On 64-bit Linux with a matching NVIDIA Vulkan / CUDA device, two more: pictures handed over from GPU memory encode to the same packets as the same pictures from host memory, through B-frame reordering and flush (they print and return when there is no matching device), and a GPU picture the encoder declines leaves the oldest packet to the next host encode or flush |
 | `tests/it/nvenc_hevc.rs` (Windows, NVIDIA with HEVC) | HEVC from NVENC (1280×720, 6 Mbps, 72 frames, keyframe every 24) decodes with our HEVC decoder at worst 48.9 dB luma / 51.0 dB chroma PSNR; IDR at 0, 24, 48; dts strictly increasing, pts a permutation, `sps_max_num_reorder_pics` within the dts shift; no parameter sets in the samples; the `hvcC`'s profile / tier / level bytes are the SPS's own; VUI BT.709 limited and timing `(1, 24)`; hostile configurations, sizes, planes and encoders dropped mid-stream give errors, never panics; keyframes every 1–2 pictures without B-frames |
 | `tests/it/nvenc_hevc_export.rs` (Windows, NVIDIA with HEVC) | H.265 export through the real pipeline, MP4 and QuickTime, toggle Auto and Off: counters (72 frames, 1 session, 0 declined), our decoder against the software H.264 export at worst 54.8 dB luma PSNR, ffprobe `codec_name=hevc`, `profile=Main`, `codec_tag_string=hvc1`, `pix_fmt=yuv420p`, BT.709 limited, 72 frames, 24/1, keyframes at 0 and 48, start 0, `ffmpeg -xerror` clean; with AAC audio; 1920×1080 and 642×362 cropped back from the coded size; every decline (HDR, analysis pass, two-pass, interlaced, non-square pixels, MXF, sizes over 65535, odd sizes, sizes outside the GPU's limits) an error naming NVENC, counted once; H.264 with hardware encoding Off never touches NVENC |
 | `tests/it/nvenc_rgba_input.rs` (Windows, NVIDIA) | RGBA input, HEVC Main and H.264 High, 1280×720: solid red, green, blue, white, black and grey decode (our decoder) to the exact BT.709 limited codes of `rgba_to_yuv420_8`, within 2; a moving picture at worst 47.7 dB luma / 50.7 dB chroma PSNR against that conversion; Main 10 has no RGBA input; short pictures and planar / RGBA pictures for the other kind of encoder are errors |
@@ -435,7 +439,7 @@ surface over as a DMABUF - the plane layout, the objects' file descriptors and t
 modifiers, checked against the C layout in `abi_tests.rs` and on a real driver in `va.rs`'s test -
 but nothing imports it into wgpu yet, which needs raw Vulkan (`wgpu-hal`) and a same-GPU rule);
 B-frames in the VideoToolbox encoders and 10-bit / HDR HEVC (Main 10) in
-VideoToolbox; VP9 through VA-API (Linux), and VA-API encoding; field-coded H.264; 4:4:4 and 4:2:2 encoding with NVENC, HDR
+VideoToolbox; VA-API encoding; field-coded H.264; 4:4:4 and 4:2:2 encoding with NVENC, HDR
 H.264 with NVENC (HDR H.264 stays with the software encoder), HDR10 MaxCLL / MaxFALL measured from
 the pictures (they are written as 0, unknown), AV1 with NVENC, H.265 on Linux without NVENC, and encoders
 from vendors other than NVIDIA, AMD and Intel on Windows (through Media Foundation); VP9 / AV1 4:4:4 and 12-bit on Windows.
